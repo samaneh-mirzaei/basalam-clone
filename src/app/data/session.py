@@ -9,7 +9,14 @@ from app.core.config import settings
 
 @lru_cache
 def engine() -> Engine:
-    return create_engine(settings().database_url.get_secret_value(), pool_pre_ping=True, hide_parameters=True)
+    config = settings()
+    return create_engine(
+        config.database_url.get_secret_value(),
+        pool_pre_ping=True,
+        hide_parameters=True,
+        pool_size=config.database_pool_size,
+        max_overflow=config.database_max_overflow,
+    )
 
 
 def get_session() -> Iterator[Session]:

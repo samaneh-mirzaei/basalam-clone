@@ -1,6 +1,6 @@
 from functools import lru_cache
 
-from pydantic import SecretStr, field_validator
+from pydantic import Field, SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from sqlalchemy.engine import make_url
 
@@ -12,6 +12,8 @@ class Settings(BaseSettings):
     jwt_issuer: str = "basalam"
     jwt_audience: str = "basalam-api"
     access_token_minutes: int = 60
+    database_pool_size: int = Field(default=15, ge=1)
+    database_max_overflow: int = Field(default=0, ge=0)
 
     @field_validator("database_url")
     @classmethod

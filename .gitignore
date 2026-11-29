@@ -24,8 +24,16 @@ dist/
 .coverage
 .coverage.*
 htmlcov/
+# Raw benchmark artifacts and private investigation notes
+/load_tests/AUDIT.md
+/load_tests/PERFORMANCE_FIX_REPORT.md
+/load_tests/reports/*
+!/load_tests/reports/.gitkeep
+/load_tests/*.env
+/load_tests/*accounts*.json
 
 # Local database and logs
+/backups/
 postgres-data/
 *.log
 

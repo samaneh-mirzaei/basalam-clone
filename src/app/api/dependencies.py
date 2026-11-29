@@ -8,7 +8,9 @@ from app.core.security import read_token
 from app.data.session import get_session
 from app.schemas.users.models import User
 
-SessionDep = Annotated[Session, Depends(get_session)]
+# Routes materialize their responses before returning; release connections before
+# network transmission so slow clients cannot retain request transactions.
+SessionDep = Annotated[Session, Depends(get_session, scope="function")]
 bearer = HTTPBearer(auto_error=False)
 
 

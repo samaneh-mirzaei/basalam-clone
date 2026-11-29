@@ -1,6 +1,6 @@
 from datetime import datetime
 
-from sqlalchemy import BigInteger, CheckConstraint, DateTime, ForeignKey, Index, Integer, SmallInteger, String, Text, UniqueConstraint, func
+from sqlalchemy import BigInteger, CheckConstraint, DateTime, ForeignKey, Index, Integer, SmallInteger, String, Text, UniqueConstraint, func, text
 from sqlalchemy.orm import Mapped, mapped_column
 from sqlalchemy.dialects.postgresql import ENUM
 
@@ -16,6 +16,7 @@ class Product(Base):
         UniqueConstraint("id", "shop_id", name="uq_product_id_shop"),
         Index("ix_products_shop_status", "shop_id", "status"),
         Index("ix_products_category_id", "category_id"),
+        Index("ix_products_published_created_id", text("created_at DESC"), text("id DESC"), postgresql_where=text("status = 'published'")),
     )
     id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
     shop_id: Mapped[int] = mapped_column(BigInteger, ForeignKey("shops.id", ondelete="RESTRICT"), nullable=False)
