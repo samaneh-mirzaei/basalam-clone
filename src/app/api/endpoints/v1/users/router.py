@@ -1,19 +1,18 @@
 from typing import Annotated
 
-from fastapi import APIRouter, Body, Depends, Request
-from sqlalchemy import select
+from anyio import to_thread
+from fastapi import APIRouter, Body, Query, Request
 from sqlalchemy.exc import IntegrityError
 
 from app.api.dependencies import CurrentUser, SessionDep
 from app.api.http import created, supplied_patch_fields
 from app.api.http import ContractRoute
 from app.api.representations import user_data, wallet_data
-from app.core.config import settings
 from app.core.errors import APIError
-from app.core.security import hash_password, issue_token, verify_password
-from app.schemas.users.models import User
+from app.core.security import hash_password, signing_key, verify_password
+from app.core.argon2_queue import run_argon2
 from app.schemas.users.requests import Credentials, ProfilePatch, Registration
-from app.services.users.provision import provision_user
+from app.services.users.authentication import begin_login, finish_login, register_account, token_data
 
 router = APIRouter(route_class=ContractRoute)
 
@@ -23,34 +22,40 @@ router = APIRouter(route_class=ContractRoute)
     status_code=201,
     tags=["Users"],
     summary="Register a customer",
-    description="Create a customer account using an Iranian mobile number, name, and password (minimum 8 characters). Registration atomically creates a wallet with a 1,000,000 Toman welcome credit and an empty cart. Returns 201 with the user and wallet; a duplicate mobile returns 409. Operator and admin accounts cannot be registered here.",
+    description="Create a customer account using an Iranian mobile number, name, and password (minimum 8 characters). Registration atomically creates a wallet with a 1,000,000 Toman welcome credit and an empty cart. Returns 201 with the user, wallet, and a Bearer access token in data.session. Set sign_in=false to create the account without an access token. A duplicate mobile returns 409. Public registration creates customer accounts only.",
+    responses={503: {"description": "Password processing is busy. Retry after the Retry-After interval."}},
 )
-def register(body: Registration, request: Request, session: SessionDep):
+async def register(
+    request: Request,
+    body: Registration,
+    session: SessionDep,
+    sign_in: Annotated[bool, Query(description="Set to false to skip automatic sign-in after registration.")] = True,
+):
+    if sign_in:
+        signing_key()
+    password_hash = await run_argon2(request, hash_password, body.password)
     try:
-        user, wallet = provision_user(session, body.mobile, body.full_name, body.password)
-        session.commit()
+        user, wallet = await to_thread.run_sync(register_account, session, body.mobile, body.full_name, password_hash)
     except IntegrityError as exc:
-        session.rollback()
         raise APIError(409, "MOBILE_ALREADY_REGISTERED", "Mobile number is already registered.") from exc
-    session.refresh(user)
-    session.refresh(wallet)
-    return created({"user": user_data(user), "wallet": wallet_data(wallet)}, "/api/v1/users/me")
-
+    payload = {"user": user, "wallet": wallet}
+    if sign_in:
+        payload["session"] = token_data(int(user["id"]))
+    return created(payload, "/api/v1/users/me")
 
 @router.post(
     "/auth/tokens",
     tags=["Authentication"],
     summary="Sign in and receive a JWT",
     description="Exchange a registered mobile number and password for a Bearer access token. Include it in later requests as `Authorization: Bearer <access_token>`. Returns 401 for invalid credentials and 403 for an inactive account. Access tokens expire after the configured lifetime (60 minutes by default).",
+    responses={503: {"description": "Password processing is busy. Retry after the Retry-After interval."}},
 )
-def token(body: Credentials, session: SessionDep):
-    user = session.scalar(select(User).where(User.mobile == body.mobile))
-    if user is None or not verify_password(user.password_hash, body.password):
+async def token(request: Request, body: Credentials, session: SessionDep):
+    user_id, password_hash = await to_thread.run_sync(begin_login, session, body.mobile)
+    if not await run_argon2(request, verify_password, password_hash, body.password):
         raise APIError(401, "INVALID_CREDENTIALS", "Invalid credentials.")
-    if not user.is_active:
-        raise APIError(403, "ACCOUNT_INACTIVE", "Account is inactive.")
-    return {"data": {"access_token": issue_token(user.id), "token_type": "Bearer", "expires_in_seconds": settings().access_token_minutes * 60, "user": user_data(user)}}
-
+    user = await to_thread.run_sync(finish_login, session, user_id, password_hash)
+    return {"data": {**token_data(user_id), "user": user}}
 
 @router.get(
     "/users/me",
