@@ -40,7 +40,7 @@ class WalletTransaction(Base):
         CheckConstraint("reason <> 'adjustment' OR (note IS NOT NULL AND length(btrim(note)) > 0)", name="ck_wtx_adjustment_note"),
         UniqueConstraint("wallet_id", "reason", "reference_id", name="uq_wallet_txn_idempotency"),
         Index("uq_wtx_one_initial_credit", "wallet_id", unique=True, postgresql_where=text("reason = 'initial_credit'")),
-        Index("ix_wallet_transactions_wallet_created", "wallet_id", "created_at"),
+        Index("ix_wallet_transactions_wallet_created_id", "wallet_id", text("created_at DESC"), text("id DESC")),
     )
     id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
     wallet_id: Mapped[int] = mapped_column(BigInteger, ForeignKey("wallets.id", ondelete="RESTRICT"), nullable=False)

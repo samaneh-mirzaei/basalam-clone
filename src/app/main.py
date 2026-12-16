@@ -15,6 +15,7 @@ from app.core.errors import (
     validation_error,
 )
 from app.data.session import engine
+from app.core import timing
 
 app = FastAPI(title="Basalam Marketplace")
 app.add_exception_handler(HTTPException, http_error)
@@ -57,3 +58,7 @@ def ready() -> dict[str, str]:
     except SQLAlchemyError as exc:
         raise APIError(503, "DATABASE_UNAVAILABLE", "Database is unavailable.") from exc
     return {"status": "ready"}
+
+
+if timing.enabled():
+    app.add_middleware(timing.RequestTimingMiddleware)

@@ -3,7 +3,7 @@ from typing import Annotated, Literal
 from fastapi import APIRouter, Body, Path, Request
 from sqlalchemy import select
 
-from app.api.catalog import catalog_response
+from app.api.catalog import cached_catalog_response, catalog_response
 from app.api.http import ContractRoute
 from app.api.http import created, supplied_patch_fields
 from app.api.dependencies import AdminUser, SessionDep
@@ -11,6 +11,7 @@ from app.api.representations import category_data
 from app.core.errors import APIError
 from app.schemas.categories.models import Category
 from app.schemas.categories.requests import CategoryCreate, CategoryPatch
+from app.services.catalog_cache import catalog_cache
 from app.services.categories.service import create_category, edit_category
 
 router = APIRouter(route_class=ContractRoute)
@@ -23,17 +24,22 @@ router = APIRouter(route_class=ContractRoute)
     description="Public read of active categories. `format=tree` (default) nests children under parents; `format=flat` returns a flat array. There is no pagination. Public responses support ETags and `If-None-Match`.",
 )
 def categories(request: Request, session: SessionDep, format: Literal["tree", "flat"] = "tree"):
+    cache = catalog_cache() if "authorization" not in request.headers else None
+    lookup = cache.lookup("categories", format) if cache is not None else None
+    cached = cached_catalog_response(request, lookup)
+    if cached is not None:
+        return cached
     rows = session.scalars(select(Category).where(Category.is_active.is_(True)).order_by(Category.id)).all()
     flat = [category_data(row) for row in rows]
     if format == "flat":
-        return catalog_response(request, flat)
+        return catalog_response(request, flat, cache_lookup=lookup)
     nodes = {row["id"]: {**row, "children": []} for row in flat}
     roots = []
     for row in flat:
         node = nodes[row["id"]]
         parent = nodes.get(row["parent_id"])
         (parent["children"] if parent else roots).append(node)
-    return catalog_response(request, roots)
+    return catalog_response(request, roots, cache_lookup=lookup)
 
 
 @router.get(

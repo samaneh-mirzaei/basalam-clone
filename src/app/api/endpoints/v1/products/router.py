@@ -1,12 +1,21 @@
+import re
 from datetime import datetime
 from typing import Annotated, Literal
 
 from fastapi import APIRouter, Body, Header, Request
 from fastapi.responses import JSONResponse
-from sqlalchemy import and_, or_, select
+from sqlalchemy import literal_column, select
 from sqlalchemy.exc import IntegrityError
 
-from app.api.catalog import catalog_response, decode_cursor, encode_cursor, page_response
+from app.api.catalog import (
+    PUBLIC_CACHE,
+    REVALIDATE_PUBLIC,
+    cached_catalog_response,
+    catalog_response,
+    decode_cursor,
+    encode_cursor,
+    page_response,
+)
 from app.api.dependencies import CurrentUser, OptionalUser, SessionDep, can_inspect_private_products
 from app.api.http import ContractRoute, created, supplied_patch_fields
 from app.api.representations import product_data, shop_data
@@ -15,8 +24,12 @@ from app.schemas.categories.models import Category
 from app.schemas.products.models import Product, ProductImage
 from app.schemas.shops.models import Shop
 from app.schemas.products.requests import ProductPatch, ProductWrite
+from app.services.catalog_cache import catalog_cache, invalidate_catalog_cache
+from app.services.products.queries import search_page_query
+from app.services.products import templates
 
 router = APIRouter(route_class=ContractRoute)
+SEARCH_TOKEN = re.compile(r"[^\W_]{3}")
 
 
 def visible(product: Product, shop: Shop, user) -> bool:
@@ -31,38 +44,71 @@ def product_tag(product: Product, shop: Shop) -> str:
     "/products",
     tags=["Products"],
     summary="Search visible products",
-    description="SQL-backed search of published products from active shops. `q` searches title and description; category includes descendants. Filter by shop, price range, or stock, then sort by creation time or price. Use `limit` (1–100) and the returned `next_cursor`; reuse a cursor only with the same filters and sort. Public results support ETags and `If-None-Match`.",
+    description="SQL-backed search of published products from active shops. `q` searches title and description and requires at least three consecutive letters or digits; category includes descendants. Filter by shop, price range, or stock, then sort by creation time or price. Use `limit` (1â€“100) and the returned `next_cursor`; reuse a cursor only with the same filters and sort. Public results support ETags and `If-None-Match`.",
 )
 def list_products(request: Request, session: SessionDep, q: str | None = None, category_id: int | None = None, shop_id: int | None = None, min_price: int | None = None, max_price: int | None = None, in_stock: bool | None = None, sort: Literal["created_at", "price"] = "created_at", direction: Literal["asc", "desc"] = "desc", cursor: str | None = None, limit: int = 20):
     if not 1 <= limit <= 100 or (min_price is not None and min_price < 0) or (max_price is not None and max_price < 0) or (min_price is not None and max_price is not None and min_price > max_price):
         raise APIError(422, "VALIDATION_FAILED", "Invalid product filters.")
+    if q and not SEARCH_TOKEN.search(q):
+        raise APIError(422, "VALIDATION_FAILED", "Search must include at least three consecutive letters or digits.")
     filters = {"q": q, "category_id": category_id, "shop_id": shop_id, "min_price": min_price, "max_price": max_price, "in_stock": in_stock, "sort": sort, "direction": direction}
     marker = decode_cursor(cursor, filters)
-    query = select(Product).join(Shop, Shop.id == Product.shop_id).where(Product.status == "published", Shop.status == "active")
-    if q:
-        query = query.where(or_(Product.title.ilike(f"%{q}%"), Product.description.ilike(f"%{q}%")))
-    if category_id is not None:
-        descendants = select(Category.id).where(Category.id == category_id, Category.is_active.is_(True)).cte(recursive=True)
-        descendants = descendants.union_all(select(Category.id).where(Category.parent_id == descendants.c.id, Category.is_active.is_(True)))
-        query = query.where(Product.category_id.in_(select(descendants.c.id)))
-    if shop_id is not None:
-        query = query.where(Product.shop_id == shop_id)
-    if min_price is not None:
-        query = query.where(Product.price >= min_price)
-    if max_price is not None:
-        query = query.where(Product.price <= max_price)
-    if in_stock is not None:
-        query = query.where(Product.stock_quantity > 0 if in_stock else Product.stock_quantity == 0)
-    field = Product.price if sort == "price" else Product.created_at
-    if marker:
-        value = int(marker[0]) if sort == "price" else datetime.fromisoformat(marker[0])
-        comparison = (field > value) | ((field == value) & (Product.id > marker[1])) if direction == "asc" else (field < value) | ((field == value) & (Product.id < marker[1]))
-        query = query.where(comparison)
-    query = query.order_by(field.asc() if direction == "asc" else field.desc(), Product.id.asc() if direction == "asc" else Product.id.desc())
-    rows = session.scalars(query.limit(limit + 1)).all()
+    lookup = None
+    cache_control = PUBLIC_CACHE
+    default_page = (
+        cursor is None
+        and limit == 20
+        and sort == "created_at"
+        and direction == "desc"
+        and all(value is None for value in (q, category_id, shop_id, min_price, max_price, in_stock))
+    )
+    if default_page and "authorization" not in request.headers:
+        cache = catalog_cache()
+        if cache is not None and cache.enabled("products"):
+            # Require browser/proxy revalidation so their freshness window
+            # does not extend the short Redis TTL for stock and price.
+            cache_control = REVALIDATE_PUBLIC
+            lookup = cache.lookup("products", "default")
+            cached = cached_catalog_response(request, lookup, cache_control)
+            if cached is not None:
+                return cached
+    if q and templates.enabled():
+        statement, parameters = templates.search_query(q, category_id, shop_id, min_price, max_price,
+                                                      in_stock, sort, direction, marker, limit)
+        rows = session.scalars(statement, parameters).all()
+    else:
+        # Keep the fixed partial-index predicate visible in generic prepared search plans.
+        # This SQL literal is an application constant; user input remains bound.
+        published_status = literal_column("'published'") if q or shop_id is not None else "published"
+        query = select(Product).join(Shop, Shop.id == Product.shop_id).where(Product.status == published_status, Shop.status == "active")
+        if category_id is not None:
+            descendants = select(Category.id).where(Category.id == category_id, Category.is_active.is_(True)).cte(recursive=True)
+            descendants = descendants.union_all(select(Category.id).where(Category.parent_id == descendants.c.id, Category.is_active.is_(True)))
+            query = query.where(Product.category_id.in_(select(descendants.c.id)))
+        if shop_id is not None:
+            query = query.where(Product.shop_id == shop_id)
+        if min_price is not None:
+            query = query.where(Product.price >= min_price)
+        if max_price is not None:
+            query = query.where(Product.price <= max_price)
+        if in_stock is not None:
+            query = query.where(Product.stock_quantity > 0 if in_stock else Product.stock_quantity == 0)
+        field = Product.price if sort == "price" else Product.created_at
+        if marker:
+            value = int(marker[0]) if sort == "price" else datetime.fromisoformat(marker[0])
+            comparison = (field > value) | ((field == value) & (Product.id > marker[1])) if direction == "asc" else (field < value) | ((field == value) & (Product.id < marker[1]))
+            query = query.where(comparison)
+        if q:
+            query = search_page_query(query, q, field, direction, limit + 1)
+        else:
+            query = query.order_by(field.asc() if direction == "asc" else field.desc(), Product.id.asc() if direction == "asc" else Product.id.desc()).limit(limit + 1)
+        rows = session.scalars(query).all()
     last = rows[limit - 1] if len(rows) > limit else None
     next_cursor = encode_cursor(filters, [last.price if sort == "price" else last.created_at.isoformat(), last.id]) if last else None
-    return page_response(request, [product_data(row) for row in rows[:limit]], limit, next_cursor)
+    return page_response(
+        request, [product_data(row) for row in rows[:limit]], limit, next_cursor,
+        cache_lookup=lookup, cache_control=cache_control,
+    )
 
 
 @router.post(
@@ -85,6 +131,8 @@ def create_product(body: ProductWrite, user: CurrentUser, session: SessionDep):
     product = Product(shop_id=shop.id, **body.model_dump())
     session.add(product)
     session.commit()
+    if body.status == "published":
+        invalidate_catalog_cache("products")
     session.refresh(product)
     return created(product_data(product), f"/api/v1/products/{product.id}")
 
@@ -134,5 +182,6 @@ def update_product(product_id: int, body: Annotated[ProductPatch, Body(media_typ
         setattr(product, field, value)
     product.version += 1
     session.commit()
+    invalidate_catalog_cache("products")
     session.refresh(product)
     return JSONResponse({"data": product_data(product)}, headers={"ETag": product_tag(product, shop), "Cache-Control": "private, no-store"})

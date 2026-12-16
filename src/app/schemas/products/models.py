@@ -15,7 +15,13 @@ class Product(Base):
         CheckConstraint("status IN ('draft', 'published', 'hidden', 'archived')", name="ck_product_status"),
         UniqueConstraint("id", "shop_id", name="uq_product_id_shop"),
         Index("ix_products_shop_status", "shop_id", "status"),
+        Index("ix_products_published_shop_created_id", "shop_id", text("created_at DESC"), text("id DESC"),
+              postgresql_where=text("status = 'published'")),
         Index("ix_products_category_id", "category_id"),
+        Index("ix_products_published_price_id", "price", "id", postgresql_where=text("status = 'published'")),
+        Index("ix_products_published_unavailable_created_id", text("created_at DESC"), text("id DESC"), postgresql_where=text("status = 'published' AND stock_quantity = 0")),
+        Index("ix_products_published_title_trgm", "title", postgresql_using="gin", postgresql_ops={"title": "gin_trgm_ops"}, postgresql_where=text("status = 'published'")),
+        Index("ix_products_published_description_trgm", "description", postgresql_using="gin", postgresql_ops={"description": "gin_trgm_ops"}, postgresql_where=text("status = 'published'")),
         Index("ix_products_published_created_id", text("created_at DESC"), text("id DESC"), postgresql_where=text("status = 'published'")),
     )
     id: Mapped[int] = mapped_column(BigInteger, primary_key=True)

@@ -4,6 +4,7 @@ from sqlalchemy.orm import Session
 
 from app.core.errors import APIError
 from app.schemas.categories.models import Category
+from app.services.catalog_cache import invalidate_catalog_cache
 
 
 def lock_taxonomy(session: Session) -> None:
@@ -26,6 +27,7 @@ def commit_category(session: Session) -> None:
     except IntegrityError as exc:
         session.rollback()
         raise APIError(409, "CATEGORY_SLUG_EXISTS", "Category slug already exists.") from exc
+    invalidate_catalog_cache("categories")
 
 
 def create_category(session: Session, values: dict) -> Category:

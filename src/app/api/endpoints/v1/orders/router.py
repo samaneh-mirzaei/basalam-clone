@@ -3,7 +3,7 @@ from typing import Annotated, Literal
 
 from fastapi import APIRouter, Path, Query, Request
 from fastapi.responses import JSONResponse
-from sqlalchemy import select, tuple_
+from sqlalchemy import literal_column, select, tuple_
 from sqlalchemy.exc import IntegrityError
 
 from app.api.catalog import decode_cursor, encode_cursor, page_response
@@ -13,8 +13,9 @@ from app.core.errors import APIError
 from app.core.audit import audit_log
 from app.schemas.orders.models import Order
 from app.schemas.orders.requests import CheckoutRequest
+from app.services.catalog_cache import invalidate_catalog_cache
 from app.services.orders.checkout import checkout, checkout_hash, prior_order
-from app.services.orders.queries import order_data, order_summary
+from app.services.orders.queries import order_data, order_summaries
 
 router = APIRouter(tags=["Orders"], route_class=ContractRoute)
 
@@ -30,6 +31,8 @@ def create_order(body: CheckoutRequest, user: CurrentUser, session: SessionDep):
         if order is None:
             raise
         created = False
+    if created:
+        invalidate_catalog_cache("products")
     data = order_data(session, order)
     headers = {"Cache-Control": "private, no-store"}
     if created:
@@ -47,7 +50,9 @@ def list_orders(request: Request, user: CurrentUser, session: SessionDep, status
     marker = decode_cursor(cursor, filters)
     query = select(Order).where(Order.customer_id == user.id)
     if status is not None:
-        query = query.where(Order.status == status)
+        # Keep the partial index predicate available to generic prepared plans.
+        status_value = literal_column("'cancelled'") if status == "cancelled" else status
+        query = query.where(Order.status == status_value)
     if placed_from is not None:
         query = query.where(Order.placed_at >= placed_from)
     if placed_to is not None:
@@ -60,7 +65,7 @@ def list_orders(request: Request, user: CurrentUser, session: SessionDep, status
     rows = session.scalars(query.order_by(Order.placed_at.desc(), Order.id.desc()).limit(limit + 1)).all()
     last = rows[limit - 1] if len(rows) > limit else None
     next_cursor = encode_cursor(filters, [last.placed_at.isoformat(), last.id]) if last else None
-    return page_response(request, [order_summary(session, order) for order in rows[:limit]], limit, next_cursor, private=True)
+    return page_response(request, order_summaries(session, rows[:limit]), limit, next_cursor, private=True)
 
 
 @router.get("/orders/{order_id}", summary="Read an order receipt", description="Return the complete purchased address, item and fee snapshots, payment, parcel states, and linked return and refund summaries. Only the customer or an admin may read it; other users receive 404. Admin access to another customer's receipt is audit logged.")

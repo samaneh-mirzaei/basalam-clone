@@ -7,7 +7,8 @@ from starlette.exceptions import HTTPException
 
 
 class APIError(Exception):
-    def __init__(self, status: int, code: str, message: str, details: list[dict] | None = None):
+    def __init__(self, status: int, code: str, message: str, details: list[dict] | None = None, *, headers: dict | None = None):
+        self.headers = headers
         self.status = status
         self.code = code
         self.message = message
@@ -15,7 +16,7 @@ class APIError(Exception):
 
 
 async def domain_error(request: Request, exc: APIError) -> JSONResponse:
-    return error_response(request, exc.status, exc.code, exc.message, exc.details)
+    return error_response(request, exc.status, exc.code, exc.message, exc.details, headers=exc.headers)
 
 
 def error_response(request: Request, status: int, code: str, message: str, details: list[dict] | None = None, headers: dict | None = None) -> JSONResponse:

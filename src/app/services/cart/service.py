@@ -1,5 +1,5 @@
-from sqlalchemy import delete, func, select
-from sqlalchemy.orm import Session
+from sqlalchemy import delete, func, select, true
+from sqlalchemy.orm import Session, aliased
 
 from app.api.representations import timestamp
 from app.core.errors import APIError
@@ -31,10 +31,16 @@ def buyable_product(session: Session, product_id: int, user: User, quantity: int
 
 
 def cart_summary(session: Session, cart: Cart, user_id: int) -> dict:
+    # A per-item lookup prevents a merge join from scanning the product
+    # primary key up to the largest ID in a small cart.
+    cart_product = aliased(
+        Product,
+        select(Product).where(Product.id == CartItem.product_id).correlate(CartItem).limit(1).lateral(),
+    )
     rows = session.execute(
-        select(CartItem, Product, Shop)
-        .join(Product, Product.id == CartItem.product_id)
-        .join(Shop, Shop.id == Product.shop_id)
+        select(CartItem, cart_product, Shop)
+        .join_from(CartItem, cart_product, true())
+        .join_from(cart_product, Shop, Shop.id == cart_product.shop_id)
         .where(CartItem.cart_id == cart.id)
         .order_by(CartItem.added_at, CartItem.id)
     ).all()

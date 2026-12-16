@@ -1,6 +1,6 @@
 from datetime import datetime
 
-from sqlalchemy import BigInteger, CheckConstraint, DateTime, ForeignKey, Index, String, UniqueConstraint, func
+from sqlalchemy import BigInteger, CheckConstraint, DateTime, ForeignKey, Index, String, UniqueConstraint, func, text
 from sqlalchemy.dialects.postgresql import ENUM
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -14,7 +14,9 @@ class Order(Base):
         CheckConstraint("total_amount > 0", name="ck_order_total"),
         CheckConstraint("(status = 'cancelled') = (cancelled_at IS NOT NULL)", name="ck_order_cancel_consistent"),
         CheckConstraint("request_hash ~ '^[0-9a-f]{64}$'", name="ck_order_request_hash"),
-        Index("ix_orders_customer_placed", "customer_id", "placed_at"),
+        Index("ix_orders_customer_placed_id", "customer_id", text("placed_at DESC"), text("id DESC")),
+        Index("ix_orders_customer_cancelled_placed_id", "customer_id", text("placed_at DESC"), text("id DESC"),
+              postgresql_where=text("status = 'cancelled'")),
     )
 
     id: Mapped[int] = mapped_column(BigInteger, primary_key=True)

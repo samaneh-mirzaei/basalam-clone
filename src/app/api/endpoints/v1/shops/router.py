@@ -11,6 +11,7 @@ from app.api.representations import shop_data
 from app.core.errors import APIError
 from app.schemas.shops.models import Shop
 from app.schemas.shops.requests import ShopPatch, ShopWrite
+from app.services.catalog_cache import invalidate_catalog_cache
 
 router = APIRouter(route_class=ContractRoute)
 
@@ -123,6 +124,8 @@ def update_shop(shop_id: int, body: Annotated[ShopPatch, Body(media_type="applic
     except IntegrityError as exc:
         session.rollback()
         raise APIError(409, "SHOP_SLUG_EXISTS", "Shop slug already exists.") from exc
+    if "status" in changes:
+        invalidate_catalog_cache("products")
     session.refresh(shop)
     return catalog_response_for_write(shop)
 

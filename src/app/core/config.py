@@ -12,8 +12,17 @@ class Settings(BaseSettings):
     jwt_issuer: str = "basalam"
     jwt_audience: str = "basalam-api"
     access_token_minutes: int = 60
+    argon2_workers: int = Field(default=3, ge=1)
+    argon2_queue_size: int = Field(default=8, ge=0)
+    argon2_queue_timeout_seconds: float = Field(default=0.5, gt=0, le=10)
     database_pool_size: int = Field(default=15, ge=1)
     database_max_overflow: int = Field(default=0, ge=0)
+    server_max_workers: int = Field(default=8, ge=1)
+    server_db_connection_budget: int = Field(default=60, ge=1)
+    redis_url: SecretStr | None = None
+    redis_cache_namespace: str = Field(default="basalam", pattern=r"^[a-zA-Z0-9_-]+$")
+    category_cache_ttl_seconds: int = Field(default=60, ge=0)
+    product_page_cache_ttl_seconds: int = Field(default=0, ge=0, le=60)
 
     @field_validator("database_url")
     @classmethod

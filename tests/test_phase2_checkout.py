@@ -277,3 +277,48 @@ def test_checkout_serializes_cart_membership_write(monkeypatch):
         assert cart_write.status_code == 201, cart_write.text
         assert [item["product_id"] for item in receipt.json()["data"]["parcels"][0]["items"]] == [first_product]
         assert [item["product_id"] for item in client.get("/api/v1/users/me/cart", headers=buyer).json()["data"]["items"]] == [second_product]
+
+
+def test_multi_shop_cart_and_receipt_batch_children(monkeypatch):
+    from app.services.orders import queries
+
+    with TestClient(app) as client:
+        _, buyer = account(client, "Buyer")
+        products = [product(client, account(client, "Seller")[1]) for _ in range(2)]
+        for product_id in products:
+            add(client, buyer, product_id)
+        cart = client.get("/api/v1/users/me/cart", headers=buyer)
+        assert cart.status_code == 200
+        assert [item["product_id"] for item in cart.json()["data"]["items"]] == products
+
+        body = checkout_body(f"multi-{randrange(10**12)}", address(client, buyer), 250_000)
+        created = client.post("/api/v1/orders", headers=buyer, json=body)
+        assert created.status_code == 201, created.text
+        receipt = created.json()["data"]
+        assert len(receipt["parcels"]) == 2
+        assert {parcel["items"][0]["product_id"] for parcel in receipt["parcels"]} == set(products)
+
+        batches = []
+        original = queries._receipt_rows_by_parcel
+
+        def capture(session, model, parcel_ids):
+            batches.append((model.__tablename__, list(map(str, parcel_ids))))
+            return original(session, model, parcel_ids)
+
+        monkeypatch.setattr(queries, "_receipt_rows_by_parcel", capture)
+        fetched = client.get(f"/api/v1/orders/{receipt['id']}", headers=buyer)
+        assert fetched.status_code == 200 and fetched.json()["data"] == receipt
+        parcel_ids = [parcel["id"] for parcel in receipt["parcels"]]
+        assert batches == [(table, parcel_ids) for table in ("order_items", "return_requests", "refunds")]
+        history = client.get("/api/v1/users/me/orders", headers=buyer)
+        assert history.status_code == 200
+        assert history.json()["data"][0]["parcel_status_counts"] == {"pending": 2}
+
+        with Session(engine()) as session:
+            cancelled = session.get(Order, int(receipt["id"]))
+            cancelled.status = "cancelled"
+            cancelled.cancelled_at = cancelled.placed_at
+            session.commit()
+        filtered = client.get("/api/v1/users/me/orders", headers=buyer, params={"status": "cancelled"})
+        assert filtered.status_code == 200
+        assert [(row["id"], row["status"]) for row in filtered.json()["data"]] == [(receipt["id"], "cancelled")]

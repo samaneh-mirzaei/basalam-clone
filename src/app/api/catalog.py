@@ -6,37 +6,67 @@ from fastapi import Request
 from fastapi.responses import JSONResponse, Response
 
 from app.core.errors import APIError
+from app.services.catalog_cache import CatalogCacheLookup
 
 PUBLIC_CACHE = "public, max-age=60, stale-while-revalidate=300"
 PRIVATE_CACHE = "private, no-store"
+REVALIDATE_PUBLIC = "public, no-cache"
 
 
 def tag(kind: str, identifier: int, version: int) -> str:
     return f'"{kind}-{identifier}-{version}"'
 
 
-def catalog_response(request: Request, data, etag: str | None = None, private: bool = False) -> Response:
-    headers = {"Cache-Control": PRIVATE_CACHE if private else PUBLIC_CACHE}
-    if etag is None and not private:
+def cached_catalog_response(
+    request: Request, lookup: CatalogCacheLookup | None, cache_control: str = PUBLIC_CACHE,
+) -> Response | None:
+    if lookup is None or lookup.hit is None:
+        return None
+    entry = lookup.hit
+    headers = {"Cache-Control": cache_control, "ETag": entry.etag, "X-Catalog-Cache": "HIT"}
+    if request.headers.get("if-none-match") == entry.etag:
+        return Response(status_code=304, headers=headers)
+    return Response(content=entry.body, media_type="application/json", headers=headers)
+
+
+def _public_json(request: Request, payload: dict, etag: str,
+                 lookup: CatalogCacheLookup | None, cache_control: str) -> Response:
+    headers = {"Cache-Control": cache_control, "ETag": etag}
+    matches = request.headers.get("if-none-match") == etag
+    if lookup is not None:
+        headers["X-Catalog-Cache"] = "MISS"
+    if matches and lookup is None:
+        return Response(status_code=304, headers=headers)
+    response = JSONResponse(payload, headers=headers)
+    if lookup is not None:
+        lookup.store(etag, response.body)
+    if matches:
+        return Response(status_code=304, headers=headers)
+    return response
+
+
+def catalog_response(request: Request, data, etag: str | None = None, private: bool = False,
+                     *, cache_lookup: CatalogCacheLookup | None = None) -> Response:
+    if private:
+        headers = {"Cache-Control": PRIVATE_CACHE}
+        if etag:
+            headers["ETag"] = etag
+        return JSONResponse({"data": data}, headers=headers)
+    if etag is None:
         encoded = json.dumps(data, sort_keys=True, separators=(",", ":")).encode()
         etag = '"' + hashlib.sha256(encoded).hexdigest() + '"'
-    if etag:
-        headers["ETag"] = etag
-        if not private and request.headers.get("if-none-match") == etag:
-            return Response(status_code=304, headers=headers)
-    return JSONResponse({"data": data}, headers=headers)
+    return _public_json(request, {"data": data}, etag, cache_lookup, PUBLIC_CACHE)
 
 
-def page_response(request: Request, data: list, limit: int, next_cursor: str | None, private: bool = False) -> Response:
+def page_response(request: Request, data: list, limit: int, next_cursor: str | None, private: bool = False,
+                  *, cache_lookup: CatalogCacheLookup | None = None, cache_control: str = PUBLIC_CACHE) -> Response:
     page = {"limit": limit, "next_cursor": next_cursor, "has_more": next_cursor is not None}
     payload = {"data": data, "page": page}
     if private:
         return JSONResponse(payload, headers={"Cache-Control": PRIVATE_CACHE})
     encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
     etag = '"' + hashlib.sha256(encoded).hexdigest() + '"'
-    if request.headers.get("if-none-match") == etag:
-        return Response(status_code=304, headers={"ETag": etag, "Cache-Control": PUBLIC_CACHE})
-    return JSONResponse(payload, headers={"ETag": etag, "Cache-Control": PUBLIC_CACHE})
+    return _public_json(request, payload, etag, cache_lookup, cache_control)
 
 
 def filter_key(filters: dict) -> str:
