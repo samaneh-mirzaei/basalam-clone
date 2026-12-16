@@ -579,3 +579,81 @@ $env:LOAD_TEST_REPORT_DIR = Join-Path (Get-Location) ('load_tests/reports/templa
 Repeat with `--scenario anonymous` and omit `--variant search-selective`. Use matching CPU/resource monitoring from this guide in both modes. Each run takes about four minutes and can saturate an API core. The 60s warm-up is separate from the 180s measured phase; the measured Locust process ramps users again. Preserve CSV, HTML, failure details, workload/fixture hashes and process CPU data. Compare endpoint statistics as well as aggregate RPS, p50, p95, p99 and failure percentage. Do not infer endpoint gains solely from Python construction microbenchmarks. No seed, reset, index or migration is needed for this experiment.
 
 To roll back, stop the API with Ctrl+C, set `$env:BASALAM_SEARCH_TEMPLATES = '0'` in its terminal and run the same single-worker startup command again. No database changes are involved. Current evidence supports keeping the option experimental: selective throughput improved locally, while anonymous controls varied and connection failures persisted in both modes. Generated evidence stays in the ignored `load_tests/reports/` directory; it is not included in a fresh clone.
+
+## Marketplace simulation with every API operation
+
+Use this dedicated launcher for the 30-minute test. The existing `--scenario mix` keeps its
+usual safety limits and smaller set of journeys. Run the marketplace launcher from the
+repository root in **one** PowerShell terminal. It starts its own API, Redis and Locust.
+
+1. Use a disposable, already migrated local PostgreSQL database named `basalam_loadtest`
+   with 1,000,000 to 1,000,999 products. Close sessions using it, including any API
+   pointed at it. Allow disk space for a second copy, PostgreSQL WAL and reports.
+   The database role must be able to clone the source and drop its own copy.
+2. Use a Python environment containing this application, Locust and psutil. Provide
+   a trusted local Redis server executable that accepts standard Redis CLI options.
+   The automatic API worker selector needs to support four workers on this machine.
+3. Run a smoke check, then the full simulation.
+
+```powershell
+$python = '.\.venv\Scripts\python.exe'
+$redis = 'C:\path\to\redis-server.exe'
+$env:BASALAM_DATABASE_URL = 'postgresql+psycopg://USERNAME:PASSWORD@127.0.0.1:5432/basalam_loadtest'
+uv pip install --python $python -r .\load_tests\requirements.txt psutil
+& $python -B -m load_tests.marketplace --confirm-disposable-clone --redis-server $redis --smoke
+# Check the smoke report and the clone removal message before running the full test.
+& $python -B -m load_tests.marketplace --confirm-disposable-clone --redis-server $redis
+```
+
+The launcher creates a random `basalam_market_*` clone, checks its database name and
+product count, and provisions fresh shopper and staff accounts. It uses ephemeral
+credentials, a private Redis instance on loopback (128 MiB, allkeys-lru), and four API
+workers with 15 pooled connections each and zero overflow. It checks for a product list
+MISS then HIT before Locust starts. Product page, category and shop TTLs are 10, 60 and
+30 seconds respectively. All mutations, including uncapped checkout, use the clone.
+Normal exits and caught failures clean up the child processes and the clone. If forcibly
+terminated, check for leftover processes and the exact printed clone name before retrying.
+Keep logs and fixture data local.
+
+### Traffic model
+
+These are synthetic concurrent users. There is no production traffic trace. The six
+five-minute windows target **150, 400, 800, 1,000, 1,200 and 150** users, including
+transitions at 10 users per second. The last window measures recovery. Pauses between
+actions and API latency determine actual requests per second. The separate smoke test
+uses 32 users over 50 seconds, shorter journeys and a 40% checkout probability to
+exercise the workflows quickly.
+
+- One staff user manages new operators and categories. One merchant registers shops,
+  publishes products and edits both using ETags. One probe checks liveness and readiness.
+- Of the remaining users, about 62% browse anonymously with occasional signup and
+  38% log in as buyers. Browsing includes product lists and details, price sorting,
+  stock filters, varied search terms, pagination, categories and shops. Visitors wait
+  2-8 seconds between tasks.
+- A buyer session contains 6-14 decisions, with 2-7 second pauses. About 75% of decisions
+  are browsing. Other choices exercise profiles, addresses, wallet, transactions, orders,
+  saved items, cart edits and transfers. Each session has a 2% chance of checkout at the
+  end. This is a share of buyer sessions, not of requests or all visitors.
+- Buyer setup, verification and cleanup requests count toward the measured load.
+  The fixture sample and frequently purchased products are deliberately limited.
+  Do not extrapolate these results directly to production traffic or unique visitors.
+
+### Reading a run
+
+Look under `load_tests/reports/marketplace-1m-<timestamp>/` (or `smoke-1m-<timestamp>/`).
+Use `report.md` for the summary, `stages.csv` for each window and `operation-coverage.csv`
+for successful and failed counts by OpenAPI method and path. Sampled user counts show if
+a target was reached. The windows include ramps and request latencies include failures.
+Stage percentiles use nearest-rank millisecond samples. Locust HTML groups latencies into
+coarser buckets. Cache hit rate is HIT / (HIT + MISS) for GET responses with status
+200 or 304. Bypassed requests are counted separately.
+
+Check `locust.html`, `locust_failures.csv`, `locust_journeys.json` and `orders.json`
+even if Locust exits with code 1. Request errors or failed journeys can produce that exit
+code after the full duration. A selected session can be interrupted before checkout.
+The paid count is verified in PostgreSQL before clone removal. Regenerate the summary
+offline from the printed report folder with the following command.
+
+```powershell
+& $python -B -m load_tests.marketplace_report '.\load_tests\reports\marketplace-1m-<timestamp>'
+```
