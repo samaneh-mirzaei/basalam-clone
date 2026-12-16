@@ -1,6 +1,7 @@
 """Load test configuration and target safety checks."""
 
 import json
+from functools import lru_cache
 import os
 from dataclasses import dataclass
 from pathlib import Path
@@ -24,7 +25,7 @@ class Account:
 def accounts() -> list[Account]:
     path = os.getenv("LOAD_TEST_ACCOUNTS_FILE")
     if path:
-        records = json.loads(Path(path).read_text(encoding="utf-8"))
+        records = json.loads(Path(path).read_text(encoding="utf-8-sig"))
         if not isinstance(records, list) or not records:
             raise ValueError("LOAD_TEST_ACCOUNTS_FILE must contain a nonempty JSON array.")
         result = [Account(**row) for row in records]
@@ -68,3 +69,15 @@ def validate() -> str:
     url = validate_target(os.getenv("BASE_URL", "http://127.0.0.1:8000"))
     validate_writes()
     return url
+
+
+def fixtures():
+    path = os.getenv("LOAD_TEST_FIXTURES_FILE")
+    if not path:
+        return {"products": [], "category_ids": [], "shop_ids": [], "search_terms": {}, "warnings": []}
+    return _read_fixtures(path)
+
+
+@lru_cache
+def _read_fixtures(path):
+    return json.loads(Path(path).read_text(encoding="utf-8-sig"))

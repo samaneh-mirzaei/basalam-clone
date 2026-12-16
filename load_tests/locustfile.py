@@ -14,15 +14,14 @@ from load_tests.scenarios.anonymous_user import AnonymousVisitor
 
 validate()
 random.seed(int(os.getenv("LOAD_TEST_RANDOM_SEED", "42")))
-from load_tests.scenarios.reads import CatalogVisitor, ProductReader, CategoryReader, ShopReader, ProductDetailReader
-if accounts():
-    from load_tests.scenarios.reads import AccountReader
-if os.getenv("LOAD_TEST_SCENARIO") == "register" and enabled("LOAD_TEST_DISPOSABLE_DB"):
-    from load_tests.scenarios.register import RegisterLoginVisitor
-if accounts():
-    from load_tests.scenarios.authenticated_user import RegisteredVisitor
-    from load_tests.scenarios.shopping_user import ShoppingVisitor
-    from load_tests.scenarios.campaign_user import CampaignVisitor
+from load_tests.scenarios.reads import (CatalogVisitor, ProductReader, CategoryReader, ShopReader,
+    ProductDetailReader, AccountReader, ProductVariantReader, ProductSearchReader,
+    CategoryDetailReader, ShopDetailReader, OrderDetailReader, ConditionalCatalogReader)
+from load_tests.scenarios.register import RegisterLoginVisitor
+from load_tests.scenarios.authenticated_user import RegisteredVisitor, LoginVisitor
+from load_tests.scenarios.shopping_user import ShoppingVisitor
+from load_tests.scenarios.campaign_user import CampaignVisitor
+from load_tests import outcomes
 
 _statuses: Counter[tuple[str, str]] = Counter()
 
@@ -51,6 +50,17 @@ def save_distributions(environment, **kwargs):
         return
     path = Path(prefix)
     path.parent.mkdir(parents=True, exist_ok=True)
+    required = []
+    if enabled("LOAD_TEST_ENABLE_CART_WRITES"):
+        required.append("cart-write")
+    if enabled("LOAD_TEST_ENABLE_CHECKOUT"):
+        required.append("checkout")
+    if os.getenv("LOAD_TEST_SCENARIO") == "order-detail":
+        required.append("order-detail")
+    summary = outcomes.save(prefix, required)
+    if summary["failed"] or summary["missing_required"]:
+        environment.process_exit_code = 1
+
     with path.with_name(path.name + "_response_times.csv").open("w", newline="", encoding="utf-8") as output:
         writer = csv.writer(output)
         writer.writerow(["method", "endpoint", "response_time_ms_bucket", "count"])
@@ -79,3 +89,9 @@ if os.getenv("LOAD_TEST_PROFILE") == "spike":
             if elapsed < 150:
                 return min(10, peak), spawn
             return None
+
+
+@events.quitting.add_listener
+def retain_journey_failure_status(environment, **kwargs):
+    if any(n for (_, result, _), n in outcomes.COUNTS.items() if result == "failed"):
+        environment.process_exit_code = 1

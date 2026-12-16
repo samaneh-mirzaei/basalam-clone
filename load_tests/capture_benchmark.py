@@ -16,6 +16,18 @@ def save(path, data):
         json.dump(data, output, indent=2, default=str)
 
 
+def wait_for_stop(stop_file, seconds):
+    """Notice shutdown signals without waiting out the sampling interval."""
+    deadline = time.monotonic() + seconds
+    while True:
+        if stop_file is not None and stop_file.exists():
+            return True
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        time.sleep(min(0.1, remaining))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('mode', choices=['plans', 'monitor'])
@@ -23,6 +35,7 @@ def main():
     parser.add_argument('--database', choices=sorted(DISPOSABLE_DATABASES), default='basalam_loadtest')
     parser.add_argument('--seconds', type=int, default=600)
     parser.add_argument('--interval', type=float, default=2)
+    parser.add_argument('--stop-file', type=Path, help='Stop gracefully when this file appears')
     args = parser.parse_args()
     if args.seconds <= 0 or args.interval <= 0:
         parser.error('seconds and interval must be positive')
@@ -58,7 +71,7 @@ def main():
         print('Capturing every', args.interval, 'seconds. Stop with Ctrl+C after Locust ends.', flush=True)
         try:
             with (args.output / 'samples.jsonl').open('x', encoding='utf-8') as output:
-                while time.monotonic() < deadline:
+                while time.monotonic() < deadline and not (args.stop_file and args.stop_file.exists()):
                     started = time.monotonic()
                     activity = rows("""SELECT pid, application_name, state, wait_event_type, wait_event,
                         EXTRACT(EPOCH FROM clock_timestamp()-query_start) AS query_age_seconds,
@@ -87,7 +100,8 @@ def main():
                                   disks_cumulative=disks, processes=samples, database_activity=activity)
                     output.write(json.dumps(sample, default=str) + '\n')
                     output.flush()
-                    time.sleep(max(0, args.interval - (time.monotonic() - started)))
+                    if wait_for_stop(args.stop_file, min(max(0, deadline - time.monotonic()), max(0, args.interval - (time.monotonic() - started)))):
+                        break
         except KeyboardInterrupt:
             pass
         finally:

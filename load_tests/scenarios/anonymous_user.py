@@ -1,6 +1,6 @@
 from locust import task
-
 from load_tests.common import ApiUser
+import random
 
 
 class AnonymousVisitor(ApiUser):
@@ -16,14 +16,11 @@ class AnonymousVisitor(ApiUser):
 
     @task(3)
     def view_product(self):
-        products = self.products()
-        if products:
-            self.product_detail(products[0])
+        rows = self.products()
+        if rows:
+            self.product_detail(self.pick_product(rows))
 
     @task(2)
     def search_products(self):
-        products = self.products()
-        if products:
-            term = products[0].get("title", "").split()
-            if term:
-                self.products(q=term[0])
+        # Stable manifest terms and separate metrics, independent of newest title.
+        self.product_case(random.choice(("search-common", "search-selective", "search-no-match")))

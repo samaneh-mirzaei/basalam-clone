@@ -7,6 +7,7 @@ from types import SimpleNamespace
 
 from load_tests.common import ApiUser
 from load_tests.locustfile import record_status, save_distributions
+from load_tests import outcomes
 
 
 class Response:
@@ -50,6 +51,17 @@ def main() -> None:
         save_distributions(SimpleNamespace(stats=stats))
         assert "GET,GET /products,10,2" in (Path(directory) / "run_response_times.csv").read_text(encoding="utf-8")
         assert "GET /products,200,1" in (Path(directory) / "run_status_codes.csv").read_text(encoding="utf-8")
+        # Successful HTTP alone cannot claim a required checkout was tested.
+        os.environ["LOAD_TEST_ENABLE_CART_WRITES"] = "yes"
+        os.environ["LOAD_TEST_ENABLE_CHECKOUT"] = "yes"
+        outcomes.COUNTS.clear()
+        outcomes.record("checkout", "skipped", "missing-address")
+        environment = SimpleNamespace(stats=stats, process_exit_code=None)
+        save_distributions(environment)
+        assert environment.process_exit_code == 1
+        import json
+        summary = json.loads((Path(directory) / "run_journeys.json").read_text())
+        assert summary["missing_required"] == ["cart-write", "checkout"]
 
 
 if __name__ == "__main__":

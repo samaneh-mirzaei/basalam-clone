@@ -24,7 +24,8 @@ def test_target_requires_explicit_remote_staging(monkeypatch):
         config.validate_target("http://staging.example.internal")
 
 
-def test_writes_need_disposable_db_and_account_file(monkeypatch, tmp_path):
+@pytest.mark.parametrize("encoding", ["utf-8", "utf-8-sig"])
+def test_writes_need_disposable_db_and_account_file(monkeypatch, tmp_path, encoding):
     monkeypatch.setenv("LOAD_TEST_ENABLE_CART_WRITES", "yes")
     monkeypatch.delenv("LOAD_TEST_DISPOSABLE_DB", raising=False)
     with pytest.raises(ValueError, match="DISPOSABLE_DB"):
@@ -33,7 +34,7 @@ def test_writes_need_disposable_db_and_account_file(monkeypatch, tmp_path):
     with pytest.raises(ValueError, match="ACCOUNTS_FILE"):
         config.validate_writes()
     path = tmp_path / "accounts.json"
-    path.write_text(json.dumps([{"mobile": "09000000001", "password": "secret"}]), encoding="utf-8")
+    path.write_text(json.dumps([{"mobile": "09000000001", "password": "secret"}]), encoding=encoding)
     monkeypatch.setenv("LOAD_TEST_ACCOUNTS_FILE", str(path))
     config.validate_writes()
     assert config.accounts()[0].mobile == "09000000001"
