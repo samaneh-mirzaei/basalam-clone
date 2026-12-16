@@ -27,7 +27,7 @@ def commit_category(session: Session) -> None:
     except IntegrityError as exc:
         session.rollback()
         raise APIError(409, "CATEGORY_SLUG_EXISTS", "Category slug already exists.") from exc
-    invalidate_catalog_cache("categories")
+    invalidate_catalog_cache("categories", "products")
 
 
 def create_category(session: Session, values: dict) -> Category:

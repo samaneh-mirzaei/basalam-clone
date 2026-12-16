@@ -3,7 +3,7 @@ from typing import Annotated, Literal
 from fastapi import APIRouter, Body, Path, Request
 from sqlalchemy import select
 
-from app.api.catalog import cached_catalog_response, catalog_response
+from app.api.catalog import REVALIDATE_PUBLIC, cached_catalog_response, catalog_response, lookup_public
 from app.api.http import ContractRoute
 from app.api.http import created, supplied_patch_fields
 from app.api.dependencies import AdminUser, SessionDep
@@ -11,7 +11,6 @@ from app.api.representations import category_data
 from app.core.errors import APIError
 from app.schemas.categories.models import Category
 from app.schemas.categories.requests import CategoryCreate, CategoryPatch
-from app.services.catalog_cache import catalog_cache
 from app.services.categories.service import create_category, edit_category
 
 router = APIRouter(route_class=ContractRoute)
@@ -24,8 +23,7 @@ router = APIRouter(route_class=ContractRoute)
     description="Public read of active categories. `format=tree` (default) nests children under parents; `format=flat` returns a flat array. There is no pagination. Public responses support ETags and `If-None-Match`.",
 )
 def categories(request: Request, session: SessionDep, format: Literal["tree", "flat"] = "tree"):
-    cache = catalog_cache() if "authorization" not in request.headers else None
-    lookup = cache.lookup("categories", format) if cache is not None else None
+    lookup = lookup_public("categories", format)
     cached = cached_catalog_response(request, lookup)
     if cached is not None:
         return cached
@@ -49,8 +47,14 @@ def categories(request: Request, session: SessionDep, format: Literal["tree", "f
     description="Public read of one active category with its ancestor path. Returns 404 when absent or inactive. Public responses support ETags and `If-None-Match`.",
 )
 def category(category_id: int, request: Request, session: SessionDep):
+    lookup = lookup_public("categories", f"detail:{category_id}")
+    cached = cached_catalog_response(request, lookup, REVALIDATE_PUBLIC)
+    if cached is not None:
+        return cached
     row = session.get(Category, category_id)
     if row is None or not row.is_active:
+        if lookup is not None:
+            lookup.release()
         raise APIError(404, "CATEGORY_NOT_FOUND", "Category not found.")
     ancestors = []
     parent = row.parent_id
@@ -60,7 +64,8 @@ def category(category_id: int, request: Request, session: SessionDep):
             break
         ancestors.insert(0, category_data(node))
         parent = node.parent_id
-    return catalog_response(request, {**category_data(row), "ancestors": ancestors})
+    return catalog_response(request, {**category_data(row), "ancestors": ancestors},
+                            cache_lookup=lookup, cache_control=REVALIDATE_PUBLIC)
 
 
 @router.post("/categories", status_code=201, tags=["Categories"], summary="Create a category", description="Admin only. Create a category with a unique lowercase slug and optional active parent.")

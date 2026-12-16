@@ -7,6 +7,8 @@ from pathlib import Path
 
 import psutil
 from sqlalchemy import text
+from redis.exceptions import RedisError
+from app.services.catalog_cache import catalog_cache
 from app.data.session import engine
 from load_tests.config import DISPOSABLE_DATABASES
 
@@ -60,7 +62,19 @@ def main():
             print('Saved SELECT plans to', args.output)
             return
 
+        cache = catalog_cache()
+
         def snapshot(suffix):
+            if cache is not None:
+                try:
+                    info = cache.client.info()
+                    metrics = {key: info.get(key) for key in (
+                        "used_memory", "used_memory_peak", "maxmemory", "evicted_keys", "expired_keys",
+                        "keyspace_hits", "keyspace_misses",
+                    )}
+                except RedisError:
+                    metrics = {"available": False}
+                save(args.output / ("redis-" + suffix + ".json"), metrics)
             save(args.output / ('database-' + suffix + '.json'), rows("SELECT * FROM pg_stat_database WHERE datname=current_database()"))
             save(args.output / ('io-' + suffix + '.json'), rows('SELECT * FROM pg_stat_io'))
 

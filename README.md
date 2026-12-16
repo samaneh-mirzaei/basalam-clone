@@ -145,22 +145,42 @@ Add these settings to the API's local `.env` and restart the API:
 ```env
 BASALAM_REDIS_URL=redis://127.0.0.1:6379/0
 BASALAM_CATEGORY_CACHE_TTL_SECONDS=60
-BASALAM_PRODUCT_PAGE_CACHE_TTL_SECONDS=0
+BASALAM_SHOP_CACHE_TTL_SECONDS=30
+BASALAM_PRODUCT_PAGE_CACHE_TTL_SECONDS=10
 ```
 
-Categories cache `flat` and `tree` separately. Category create, edit and deactivate operations invalidate both variants after commit. A product TTL of `0` keeps product-page caching off. Set it to `10` to try the default guest product page (newest first, 20 per page, no search, filters or cursor). Published creates, product updates, shop status changes and successful new checkouts invalidate that page after commit. Checkout rechecks stock, price and visibility in PostgreSQL. Authenticated requests and the detail, search, cart, wallet and order endpoints bypass this cache.
+The product TTL defaults to `0` (off). A zero TTL disables that resource family. With the settings above, the following GET responses can use Redis.
 
-Repeat a request to check that Redis is serving the response:
+| Route under `/api/v1` | Eligible requests | Who shares the entry |
+|---|---|---|
+| `/categories`, `/categories/{id}` | Active tree, flat list, or detail with ancestors | Everyone |
+| `/products` | First 20, newest first or price ascending/descending, optionally filtered by stock | Everyone |
+| `/products` with search or category | Repeated first pages of 20, keyed by all filters and ordering | Everyone |
+| `/products/{id}` | Published item in an active shop, including shop summary and images | Guests |
+| `/shops` | First 20 active shops without search or status filters | Everyone |
+| `/shops/{id}` | Active shop | Guests |
+
+Authenticated callers retain `private, no-store` HTTP headers even when a shared public listing hits Redis. Product and shop details can vary by ownership and staff permissions, so signed-in callers follow the normal visibility checks. Personal, financial, staff-only and cursor-paginated responses bypass Redis. Checkout always checks prices, stock and visibility in PostgreSQL.
+
+Try a cold page twice, then repeat a new search three times.
 
 ```powershell
-$url = 'http://127.0.0.1:8000/api/v1/categories?format=flat'
-(Invoke-WebRequest -Uri $url).Headers['X-Catalog-Cache']
-(Invoke-WebRequest -Uri $url).Headers['X-Catalog-Cache']
+$base = 'http://127.0.0.1:8000/api/v1'
+foreach ($path in 'products?sort=price&direction=asc','products?q=ceramic') {
+    1..3 | ForEach-Object {
+        $r = Invoke-WebRequest -UseBasicParsing -Uri "$base/$path"
+        "$path  $($r.StatusCode)  $($r.Headers['X-Catalog-Cache'])"
+    }
+}
 ```
 
-An eligible cold request reports `MISS`. The next request in the same generation reports `HIT`. Redis outages fall back to PostgreSQL, and a failed invalidation can leave a cached result until its TTL expires. The cached product page uses `Cache-Control: public, no-cache` to require browser or proxy revalidation. Keep product caching disabled if the application requires immediate visibility changes during cache failures or out-of-band writes. Category responses retain the existing HTTP cache policy, so a client can still have a fresh HTTP copy after the Redis entry is invalidated.
+A cold page normally gives `MISS`, then `HIT`. An absent header means bypass. For searches and category filters the first request records only a digest. A repeat within 60 seconds can fill the response, then the third request can hit. These variants share 4,096 slots with full digest checks and TTLs capped at 15 seconds. Collisions can evict a result but cannot return another filter's data.
 
-Use the same cache settings on all workers for a deployment. Set `BASALAM_REDIS_CACHE_NAMESPACE` to a distinct value if deployments share a Redis instance. Seed scripts and direct SQL bypass API invalidation. After an out-of-band catalog change, use a fresh namespace or wait for cached entries to expire before measuring. To benchmark impact, compare the same Locust workload with matching fixtures, workers and database pool, first with a blank Redis URL and then with the chosen cache settings. Record cache hits and misses per route alongside latency, throughput, failures and database activity.
+A per-key, two-second Redis lease guards fills. Concurrent readers poll for about 40 ms before using PostgreSQL without filling. A generation and lease check prevents stale readers from repopulating invalidated entries. After commit, product edits and new purchases invalidate listings and only the affected item details. Category writes invalidate the category tree, details and product pages. Shop edits invalidate the shop listing, edited shop and product detail group because responses embed shop metadata. Shop status changes also invalidate product listings.
+
+Redis failures fall back to PostgreSQL. Failed invalidations can leave old entries until expiry. Product and shop details require HTTP revalidation. Category lists retain their existing HTTP freshness window. Disable caching for resources requiring immediate visibility during Redis outages. Direct SQL and seed scripts bypass API invalidation. After out-of-band writes, rotate `BASALAM_REDIS_CACHE_NAMESPACE` or wait for expiry. Use consistent settings across workers, separate namespaces per deployment and restart all workers together when upgrading to the v2 cache keys.
+
+See [load test cache reporting](load_tests/README.md#redis-cache-measurements) for hit rates, response times, SQL counts and Redis memory.
 
 ## Current authentication limitations
 

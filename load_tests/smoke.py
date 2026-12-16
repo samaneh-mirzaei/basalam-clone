@@ -48,7 +48,12 @@ def main() -> None:
         os.environ["LOAD_TEST_REPORT_PREFIX"] = str(prefix)
         stats = SimpleNamespace(entries={("GET /products", "GET"): SimpleNamespace(response_times={10: 2, 20: 1})})
         record_status("GET", "GET /products", 10, 12, response=SimpleNamespace(status_code=200))
+        for state, ms in [("MISS", 19), ("HIT", 2), ("HIT", 3)]:
+            record_status("GET", "GET /products", ms, 12, response=SimpleNamespace(
+                status_code=304, headers={"X-Catalog-Cache": state}))
         save_distributions(SimpleNamespace(stats=stats))
+        assert "GET /products,2,1,1,66.67,2,3,3,19,19,19,10,10,10" in (
+            Path(directory) / "run_cache.csv").read_text(encoding="utf-8")
         assert "GET,GET /products,10,2" in (Path(directory) / "run_response_times.csv").read_text(encoding="utf-8")
         assert "GET /products,200,1" in (Path(directory) / "run_status_codes.csv").read_text(encoding="utf-8")
         # Successful HTTP alone cannot claim a required checkout was tested.

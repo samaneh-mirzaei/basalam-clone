@@ -21,6 +21,7 @@ class Settings(BaseSettings):
     server_db_connection_budget: int = Field(default=60, ge=1)
     redis_url: SecretStr | None = None
     redis_cache_namespace: str = Field(default="basalam", pattern=r"^[a-zA-Z0-9_-]+$")
+    shop_cache_ttl_seconds: int = Field(default=30, ge=0, le=60)
     category_cache_ttl_seconds: int = Field(default=60, ge=0)
     product_page_cache_ttl_seconds: int = Field(default=0, ge=0, le=60)
 

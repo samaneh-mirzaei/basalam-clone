@@ -70,7 +70,7 @@ def test_asgi_record_includes_worker_context_and_full_send(tmp_path,monkeypatch)
     async def app(scope,receive,send):
         await asyncio.to_thread(lambda:timing.current.get().add(sql_execute_ms=3,sql_count=1))
         scope['state']={'request_id':'req_test'}
-        await send({'type':'http.response.start','status':200,'headers':[]})
+        await send({'type':'http.response.start','status':200,'headers':[(b'x-catalog-cache', b'MISS')]})
         await send({'type':'http.response.body','body':b'ok'})
     async def send(message):await asyncio.sleep(.01)
     middleware=timing.RequestTimingMiddleware(app)
@@ -81,6 +81,7 @@ def test_asgi_record_includes_worker_context_and_full_send(tmp_path,monkeypatch)
     row=json.loads(path.read_text())
     assert row['server_ms']>=20 and row['sql_count']==1 and row['sql_execute_ms']==3
     assert row['response_complete'] and row['request_id']=='req_test'
+    assert row['catalog_cache']=='MISS'
     assert row['query_kind']=='search' and 'private-term' not in path.read_text()
 @pytest.mark.skipif(not __import__('os').getenv('BASALAM_DATABASE_URL'), reason='requires disposable PostgreSQL')
 def test_real_postgres_execute_and_error_spans():

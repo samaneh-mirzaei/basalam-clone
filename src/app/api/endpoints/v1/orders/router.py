@@ -23,16 +23,17 @@ router = APIRouter(tags=["Orders"], route_class=ContractRoute)
 @router.post("/orders", responses={201: {"description": "Order paid and created"}}, summary="Pay for my cart", description="Create an order from your current cart using wallet funds. Supply an owned address, current displayed cart total, and a unique checkout key. Stock, snapshots, debit, payment and cart clearing commit together. Repeating the same key and payload returns the original receipt with 200; changing the payload returns 409.")
 def create_order(body: CheckoutRequest, user: CurrentUser, session: SessionDep):
     try:
-        order, created = checkout(session, user, body.checkout_key, body.address_id, body.displayed_total)
+        order, purchased_ids = checkout(session, user, body.checkout_key, body.address_id, body.displayed_total)
         session.commit()
     except IntegrityError:
         session.rollback()
         order = prior_order(session, user.id, body.checkout_key, checkout_hash(body.address_id, body.displayed_total))
         if order is None:
             raise
-        created = False
+        purchased_ids = ()
+    created = bool(purchased_ids)
     if created:
-        invalidate_catalog_cache("products")
+        invalidate_catalog_cache("products", products=purchased_ids)
     data = order_data(session, order)
     headers = {"Cache-Control": "private, no-store"}
     if created:

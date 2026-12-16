@@ -24,12 +24,42 @@ from load_tests.scenarios.campaign_user import CampaignVisitor
 from load_tests import outcomes
 
 _statuses: Counter[tuple[str, str]] = Counter()
+_cache_times: dict[tuple[str, str], Counter] = {}
+
+
+def percentile(times, percent):
+    target = (sum(times.values()) * percent + 99) // 100
+    for ms, count in sorted(times.items()):
+        target -= count
+        if target <= 0:
+            return ms
+    return ""
+
+
+def save_cache_stats(path):
+    with path.with_name(path.name + "_cache.csv").open("w", newline="", encoding="utf-8") as output:
+        writer = csv.writer(output)
+        writer.writerow(["endpoint", "hits", "misses", "bypasses", "hit_rate_pct"] + [
+            f"{status}_p{pct}_ms" for status in ("hit", "miss", "bypass") for pct in (50, 95, 99)
+        ])
+        for name in sorted({name for name, _ in _cache_times}):
+            times = [_cache_times.get((name, status), Counter()) for status in ("HIT", "MISS", "BYPASS")]
+            hits, misses, bypasses = (sum(values.values()) for values in times)
+            rate = round(100 * hits / (hits + misses), 2) if hits + misses else ""
+            writer.writerow([name, hits, misses, bypasses, rate] +
+                            [percentile(values, pct) for values in times for pct in (50, 95, 99)])
 
 
 @events.request.add_listener
 def record_status(request_type, name, response_time, response_length, response=None, exception=None, **kwargs):
     if response is not None and response.status_code:
         code = str(response.status_code)
+        if request_type == "GET" and response.status_code in (200, 304):
+            status = getattr(response, "headers", {}).get("X-Catalog-Cache")
+            if status not in ("HIT", "MISS"):
+                status = "BYPASS"
+            times = _cache_times.setdefault((name, status), Counter())
+            times[round(response_time)] += 1
     elif isinstance(exception, (TimeoutError, RequestTimeout)):
         code = "timeout"
     else:
@@ -39,6 +69,8 @@ def record_status(request_type, name, response_time, response_length, response=N
 
 @events.test_start.add_listener
 def check_run(environment, **kwargs):
+    _cache_times.clear()
+    _statuses.clear()
     if (enabled("LOAD_TEST_ENABLE_CART_WRITES") or enabled("LOAD_TEST_ENABLE_CHECKOUT")) and type(environment.runner).__name__ in {"MasterRunner", "WorkerRunner"}:
         raise RuntimeError("Write workloads require a single Locust process to keep accounts exclusive and checkout capped.")
 
@@ -50,6 +82,7 @@ def save_distributions(environment, **kwargs):
         return
     path = Path(prefix)
     path.parent.mkdir(parents=True, exist_ok=True)
+    save_cache_stats(path)
     required = []
     if enabled("LOAD_TEST_ENABLE_CART_WRITES"):
         required.append("cart-write")

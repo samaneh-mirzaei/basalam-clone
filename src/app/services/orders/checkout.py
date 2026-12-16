@@ -28,16 +28,17 @@ def prior_order(session: Session, customer_id: int, checkout_key: str, request_h
     return order
 
 
-def checkout(session: Session, user: User, checkout_key: str, address_id: str, displayed_total: int) -> tuple[Order, bool]:
+def checkout(session: Session, user: User, checkout_key: str, address_id: str, displayed_total: int) -> tuple[Order, tuple[int, ...]]:
+    """Return the order and newly debited product IDs. Replays change no inventory."""
     request_hash = checkout_hash(address_id, displayed_total)
     original = prior_order(session, user.id, checkout_key, request_hash)
     if original is not None:
-        return original, False
+        return original, ()
 
     cart = locked_cart(session, user.id)
     original = prior_order(session, user.id, checkout_key, request_hash)
     if original is not None:
-        return original, False
+        return original, ()
     lines = session.scalars(select(CartItem).where(CartItem.cart_id == cart.id).order_by(CartItem.product_id)).all()
     if not lines:
         raise APIError(409, "EMPTY_CART", "Cart is empty.")
@@ -103,4 +104,4 @@ def checkout(session: Session, user: User, checkout_key: str, address_id: str, d
     session.execute(delete(CartItem).where(CartItem.cart_id == cart.id))
     cart.updated_at = func.now()
     session.flush()
-    return order, True
+    return order, tuple(products)

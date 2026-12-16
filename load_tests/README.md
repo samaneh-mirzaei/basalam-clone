@@ -100,7 +100,7 @@ These are version 2 workloads. Keep the workload version, code hash and fixture 
 - `shopping`: task weights 5 stock lists, 4 product selections/details, 3 cart reads, 1 cart journey and 1 saved-item/transfer journey. Write tasks fall back to cart reads when disabled. Selection makes one detail request per candidate, rather than requesting the chosen detail twice.
 - `campaign`: task weights 7 stock-list-plus-hot-detail journeys, 4 common-term stock searches, 2 cart reads and 1 optional cart/checkout journey. Hot details use the first three saved fixture products; ordinary details vary across the fixture. Think time is 0.5–2 seconds, versus 2–6 seconds for other visitors.
 - `mix`: visitor-class weights anonymous 6, registered 3, shopping 2, campaign 1. These are virtual-user proportions, not HTTP percentages; task request counts and think times differ.
-- `catalog-cache`: product list followed by `If-None-Match` revalidation; 200 and 304 are reported separately in status counters. This tests HTTP conditional responses, not Redis. The current endpoint still executes its query before deciding on 304.
+- `catalog-cache`: product list followed by `If-None-Match` revalidation; 200 and 304 are reported separately in status counters. A 304 can follow either a Redis hit or a database query. Check the cache report to distinguish them.
 
 Task weights are selection probabilities, not guaranteed percentages. Request counts vary with extra cursor pages, empty datasets, startup logins and failed requests. None of these scenarios is a complete functional or security test of all application endpoints.
 
@@ -123,6 +123,14 @@ Checkout additionally needs LOAD_TEST_ENABLE_CHECKOUT=yes, owned addresses, suff
 ## Results and reproduction
 
 Locust writes aggregate and endpoint statistics with request count, mean, median/p50, p95, p99, min/max, RPS and failures. summary.csv includes p50/p95/p99, RPS and failure fraction. Multiply failure fraction by 100 for percentage. Read the same columns per endpoint in *_stats.csv. *_stats_history.csv captures history, *_failures.csv captures failures, *_response_times.csv captures histogram buckets and *_status_codes.csv captures status/network/timeout counts. HTML provides charts. Generated reports and secrets are ignored by Git.
+
+### Redis cache measurements
+
+Each run adds `*_cache.csv` with one row per Locust GET label. It covers HTTP 200 and 304 responses. Hits and misses come from `X-Catalog-Cache`. Bypasses include private requests, disabled caching, first-time search admission, Redis failure and lock timeouts. Hit rate is `100 × hits / (hits + misses)` and stays blank when both are zero. P50, P95 and P99 are in milliseconds for each outcome. Use the status and failures reports separately.
+
+With the [API Redis configuration](../README.md#optional-redis-catalog-cache) also set in the monitor terminal, `load_tests.capture_benchmark monitor` saves `redis-before.json` and `redis-after.json`. Compare `used_memory` in bytes and the change in `evicted_keys`. These counters cover the whole Redis server. Redis key hits include internal bookkeeping. Use the Locust CSV for HTTP response hits.
+
+For SQL counts, start a single API worker with a new `BASALAM_TIMING_FILE` path. Each JSONL row includes `catalog_cache`, `route`, `sql_count` and `server_ms`. A public catalog hit avoids catalog SQL. Authentication dependencies can still issue SQL. Compare Redis off and on with identical fixture, database, worker, pool, user and warm-up settings. Use a fresh cache namespace for each cold run. Fixed search fixtures favor hits, so check a varied mix before estimating real-world savings.
 
 Use the same source revision, dependency versions, server worker count, machine, database configuration, seed targets, workload, users, spawn rate, duration and warm-up. Reset and reseed to repeat a full comparison. Each run records workload settings and random seed 42; scheduling, response timing, generated timestamps and cache state still vary. Do not treat one short run as a capacity measurement. Record PostgreSQL version and hardware beside the reports.
 

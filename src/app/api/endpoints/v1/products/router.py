@@ -14,6 +14,8 @@ from app.api.catalog import (
     catalog_response,
     decode_cursor,
     encode_cursor,
+    filter_key,
+    lookup_public,
     page_response,
 )
 from app.api.dependencies import CurrentUser, OptionalUser, SessionDep, can_inspect_private_products
@@ -55,20 +57,17 @@ def list_products(request: Request, session: SessionDep, q: str | None = None, c
     marker = decode_cursor(cursor, filters)
     lookup = None
     cache_control = PUBLIC_CACHE
-    default_page = (
-        cursor is None
-        and limit == 20
-        and sort == "created_at"
-        and direction == "desc"
-        and all(value is None for value in (q, category_id, shop_id, min_price, max_price, in_stock))
-    )
-    if default_page and "authorization" not in request.headers:
+    # All callers receive the same published, active-shop listing. Keep high
+    # cardinality searches and taxonomy filters behind repeat admission.
+    repeated = bool(q) or category_id is not None
+    simple = (q is None and category_id is None and shop_id is None
+              and min_price is None and max_price is None
+              and (sort == "price" or direction == "desc"))
+    if cursor is None and limit == 20 and (simple or repeated):
         cache = catalog_cache()
         if cache is not None and cache.enabled("products"):
-            # Require browser/proxy revalidation so their freshness window
-            # does not extend the short Redis TTL for stock and price.
             cache_control = REVALIDATE_PUBLIC
-            lookup = cache.lookup("products", "default")
+            lookup = cache.lookup("products", filter_key(filters), repeated=repeated)
             cached = cached_catalog_response(request, lookup, cache_control)
             if cached is not None:
                 return cached
@@ -144,14 +143,22 @@ def create_product(body: ProductWrite, user: CurrentUser, session: SessionDep):
     description="Guests see only published products from active shops. Owners and operators can also read nonpublic products. Includes the shop summary and ordered images. Returns an ETag for updates; public callers may use `If-None-Match`. Missing or concealed products return 404.",
 )
 def get_product(product_id: int, request: Request, session: SessionDep, user: OptionalUser):
+    # Owners and staff may see unpublished products. Only cache guest details.
+    lookup = lookup_public("product_details", str(product_id)) if user is None else None
+    cached = cached_catalog_response(request, lookup, REVALIDATE_PUBLIC)
+    if cached is not None:
+        return cached
     product = session.get(Product, product_id)
     shop = session.get(Shop, product.shop_id) if product else None
     if product is None or not visible(product, shop, user):
+        if lookup is not None:
+            lookup.release()
         raise APIError(404, "PRODUCT_NOT_FOUND", "Product not found.")
     images = session.scalars(select(ProductImage).where(ProductImage.product_id == product.id).order_by(ProductImage.sort_order)).all()
     representation = {**product_data(product, [{"id": str(image.id), "url": image.url, "sort_order": image.sort_order} for image in images]), "shop": shop_data(shop)}
     private = bool(user and (user.id == shop.owner_id or can_inspect_private_products(user)))
-    return catalog_response(request, representation, product_tag(product, shop), private)
+    return catalog_response(request, representation, product_tag(product, shop), private,
+                            cache_lookup=lookup, cache_control=REVALIDATE_PUBLIC)
 
 
 @router.patch(
@@ -182,6 +189,6 @@ def update_product(product_id: int, body: Annotated[ProductPatch, Body(media_typ
         setattr(product, field, value)
     product.version += 1
     session.commit()
-    invalidate_catalog_cache("products")
+    invalidate_catalog_cache("products", products=(product_id,))
     session.refresh(product)
     return JSONResponse({"data": product_data(product)}, headers={"ETag": product_tag(product, shop), "Cache-Control": "private, no-store"})

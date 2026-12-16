@@ -6,7 +6,7 @@ from fastapi import Request
 from fastapi.responses import JSONResponse, Response
 
 from app.core.errors import APIError
-from app.services.catalog_cache import CatalogCacheLookup
+from app.services.catalog_cache import CacheGroup, CatalogCacheLookup, catalog_cache
 
 PUBLIC_CACHE = "public, max-age=60, stale-while-revalidate=300"
 PRIVATE_CACHE = "private, no-store"
@@ -15,6 +15,13 @@ REVALIDATE_PUBLIC = "public, no-cache"
 
 def tag(kind: str, identifier: int, version: int) -> str:
     return f'"{kind}-{identifier}-{version}"'
+
+
+def lookup_public(group: CacheGroup, variant: str, *, repeated: bool = False) -> CatalogCacheLookup | None:
+    cache = catalog_cache()
+    if cache is not None:
+        return cache.lookup(group, variant, repeated=repeated)
+    return None
 
 
 def cached_catalog_response(
@@ -46,7 +53,7 @@ def _public_json(request: Request, payload: dict, etag: str,
 
 
 def catalog_response(request: Request, data, etag: str | None = None, private: bool = False,
-                     *, cache_lookup: CatalogCacheLookup | None = None) -> Response:
+                     *, cache_lookup: CatalogCacheLookup | None = None, cache_control: str = PUBLIC_CACHE) -> Response:
     if private:
         headers = {"Cache-Control": PRIVATE_CACHE}
         if etag:
@@ -55,7 +62,7 @@ def catalog_response(request: Request, data, etag: str | None = None, private: b
     if etag is None:
         encoded = json.dumps(data, sort_keys=True, separators=(",", ":")).encode()
         etag = '"' + hashlib.sha256(encoded).hexdigest() + '"'
-    return _public_json(request, {"data": data}, etag, cache_lookup, PUBLIC_CACHE)
+    return _public_json(request, {"data": data}, etag, cache_lookup, cache_control)
 
 
 def page_response(request: Request, data: list, limit: int, next_cursor: str | None, private: bool = False,

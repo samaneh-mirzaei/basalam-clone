@@ -46,7 +46,7 @@ def redis_cache(monkeypatch):
     finally:
         caching.catalog_cache.cache_clear()
         if server is None:
-            keys = list(client.scan_iter(match=f"{namespace}:catalog:v1:*"))
+            keys = list(client.scan_iter(match=f"{namespace}:catalog:v2:*"))
             if keys:
                 client.delete(*keys)
         client.close()
@@ -98,9 +98,10 @@ def test_category_hit_skips_sql_and_preserves_etag(redis_cache, monkeypatch):
         assert tree.headers["x-catalog-cache"] == "MISS"
         assert tree.json()["data"][0]["children"] == []
         private = client.get("/api/v1/categories?format=flat", headers={"Authorization": "Bearer example"})
-        assert "x-catalog-cache" not in private.headers
+        assert private.headers["x-catalog-cache"] == "HIT"
+        assert private.content == first.content
         assert private.headers["cache-control"] == "private, no-store"
-    assert len(calls) == 3
+    assert len(calls) == 2
 
 
 def test_redis_failure_uses_normal_database_read(redis_cache, monkeypatch):
@@ -165,6 +166,9 @@ def test_committed_catalog_writes_invalidate_the_public_http_cache(redis_cache):
             assert refreshed.headers["x-catalog-cache"] == "MISS"
             assert any(row["id"] == category_id for row in refreshed.json()["data"])
 
+        category = f"/api/v1/categories/{category_id}"
+        assert client.get(category).headers["x-catalog-cache"] == "MISS"
+        assert client.get(category, headers=buyer).headers["x-catalog-cache"] == "HIT"
         patched = client.patch(
             f"/api/v1/categories/{category_id}", headers={**admin, **patch_type}, json={"name": "After"},
         )
@@ -174,13 +178,27 @@ def test_committed_catalog_writes_invalidate_the_public_http_cache(redis_cache):
             assert refreshed.headers["x-catalog-cache"] == "MISS"
             assert any(row["id"] == category_id and row["name"] == "After" for row in refreshed.json()["data"])
 
+        updated = client.get(category)
+        assert updated.headers["x-catalog-cache"] == "MISS"
+        assert updated.json()["data"]["name"] == "After"
+        shops = "/api/v1/shops"
+        assert client.get(shops).headers["x-catalog-cache"] == "MISS"
         shop = client.post("/api/v1/shops", headers=seller, json={"name": "Cache shop", "slug": slug})
         assert shop.status_code == 201, shop.text
         shop_id = shop.json()["data"]["id"]
+        shop_path = f"{shops}/{shop_id}"
+        assert client.get(shops).headers["x-catalog-cache"] == "MISS"
+        assert client.get(shops, headers=buyer).headers["x-catalog-cache"] == "HIT"
+        assert client.get(shops, headers={"Authorization": "Bearer invalid"}).status_code == 401
+        assert client.get(shops + "?status=closed", headers=buyer).status_code == 403
+        assert "x-catalog-cache" not in client.get(shops + "?status=closed", headers=admin).headers
+        assert client.get(shop_path).headers["x-catalog-cache"] == "MISS"
+        assert client.get(shop_path).headers["x-catalog-cache"] == "HIT"
+        assert "x-catalog-cache" not in client.get(shop_path, headers=seller).headers
         assert client.get(products).headers["x-catalog-cache"] == "MISS"
         item = client.post(
             "/api/v1/shops/me/products", headers=seller,
-            json={"title": "Original title", "price": 1000, "stock_quantity": 3, "status": "published"},
+            json={"title": "Original title", "category_id": category_id, "price": 1000, "stock_quantity": 3, "status": "published"},
         )
         assert item.status_code == 201, item.text
         product_id = item.json()["data"]["id"]
@@ -196,9 +214,31 @@ def test_committed_catalog_writes_invalidate_the_public_http_cache(redis_cache):
             assert cached.content == response.content
 
         check_page(title="Original title")
-        assert "x-catalog-cache" not in client.get(products, params={"in_stock": "true"}).headers
-        assert "x-catalog-cache" not in client.get(products, params={"q": "Original"}).headers
-        assert "x-catalog-cache" not in client.get(products, headers=seller).headers
+        shared = client.get(products, headers=seller)
+        assert shared.headers["x-catalog-cache"] == "HIT"
+        assert shared.headers["cache-control"] == "private, no-store"
+        for query in ("in_stock=true", "in_stock=false", "sort=price&direction=asc", "sort=price"):
+            path = products + "?" + query
+            first = client.get(path)
+            assert first.headers["x-catalog-cache"] == "MISS"
+            again = client.get(path, headers=buyer)
+            assert again.headers["x-catalog-cache"] == "HIT"
+            assert first.content == again.content
+        for query in ("q=Original", f"category_id={category_id}", "q=Original&min_price=1001"):
+            path = products + "?" + query
+            cold = client.get(path)
+            assert "x-catalog-cache" not in cold.headers
+            assert client.get(path).headers["x-catalog-cache"] == "MISS"
+            hit = client.get(path, headers=buyer)
+            assert hit.headers["x-catalog-cache"] == "HIT"
+            assert cold.content == hit.content
+            assert any(row["id"] == product_id for row in hit.json()["data"]) == ("min_price" not in query)
+        assert "x-catalog-cache" not in client.get(products + "?limit=1").headers
+        guest = client.get(product_detail)
+        assert guest.headers["x-catalog-cache"] == "MISS"
+        hit = client.get(product_detail, headers={"If-None-Match": guest.headers["etag"]})
+        assert hit.status_code == 304 and hit.headers["x-catalog-cache"] == "HIT"
+        assert "x-catalog-cache" not in client.get(product_detail, headers=seller).headers
         assert client.get(products, params={"cursor": "invalid"}).status_code == 400
         assert client.get(products, params={"limit": 0}).status_code == 422
 
@@ -209,6 +249,10 @@ def test_committed_catalog_writes_invalidate_the_public_http_cache(redis_cache):
         )
         assert changed.status_code == 200, changed.text
         check_page(title="Updated title", stock_quantity=3)
+        assert client.get(product_detail).json()["data"]["title"] == "Updated title"
+        assert client.get(product_detail).headers["x-catalog-cache"] == "HIT"
+        assert all(row["id"] != product_id for row in client.get(products + "?q=Original").json()["data"])
+        assert client.get(products + "?sort=price").headers["x-catalog-cache"] == "MISS"
 
         address = client.post("/api/v1/users/me/addresses", headers=buyer, json={
             "recipient_name": "Buyer", "recipient_phone": "09123456789", "province": "Tehran",
@@ -224,15 +268,109 @@ def test_committed_catalog_writes_invalidate_the_public_http_cache(redis_cache):
         order = client.post("/api/v1/orders", headers=buyer, json=body)
         assert order.status_code == 201, order.text
         check_page(stock_quantity=2)
+        assert client.get(product_detail).json()["data"]["stock_quantity"] == 2
         assert client.post("/api/v1/orders", headers=buyer, json=body).status_code == 200
         assert client.get(products).headers["x-catalog-cache"] == "HIT"
 
-        detail = client.get(f"/api/v1/shops/{shop_id}", headers=seller)
+        assert client.get(product_detail).headers["x-catalog-cache"] == "HIT"
+        # A category move changes both the ancestor path and the parent's
+        # product list even though no product has been edited.
+        parent = client.post("/api/v1/categories", headers=admin,
+                             json={"slug": slug + "-parent", "name": "New parent"}).json()["data"]
+        listing = products + "?category_id=" + str(parent["id"])
+        for _ in range(3):
+            before_move = client.get(listing)
+        assert before_move.headers["x-catalog-cache"] == "HIT"
+        assert before_move.json()["data"] == []
+        assert client.get(category).json()["data"]["ancestors"] == []
+        assert client.patch(category, headers={**admin, **patch_type},
+                            json={"parent_id": parent["id"]}).status_code == 200
+        assert client.get(category).json()["data"]["ancestors"] == [parent]
+        assert [row["id"] for row in client.get(listing).json()["data"]] == [product_id]
+        assert client.get(product_detail).headers["x-catalog-cache"] == "HIT"
+        assert client.get(products).headers["x-catalog-cache"] == "MISS"
+
+        detail = client.get(shop_path, headers=seller)
+        renamed = client.patch(shop_path, headers={**seller, **patch_type, "If-Match": detail.headers["etag"]},
+                               json={"name": "New shop name"})
+        assert renamed.status_code == 200
+        assert client.get(product_detail).json()["data"]["shop"]["name"] == "New shop name"
+        assert client.get(shop_path).json()["data"]["name"] == "New shop name"
+        detail = client.get(shop_path, headers=seller)
         closed = client.patch(
             f"/api/v1/shops/{shop_id}", headers={**seller, **patch_type, "If-Match": detail.headers["etag"]},
             json={"status": "closed"},
         )
         assert closed.status_code == 200, closed.text
+        for path in (shop_path, product_detail):
+            assert client.get(path).status_code == 404
+            for actor in (seller, admin):
+                private = client.get(path, headers=actor)
+                assert private.status_code == 200
+                assert private.headers["cache-control"] == "private, no-store"
+                assert "x-catalog-cache" not in private.headers
+            assert client.get(path).status_code == 404
         visible = client.get(products)
         assert visible.headers["x-catalog-cache"] == "MISS"
         assert all(row["id"] != product_id for row in visible.json()["data"])
+
+
+def test_product_invalidation_is_targeted_and_fences_old_fill(redis_cache):
+    cache, _ = redis_cache
+    other = cache.lookup("product_details", "9")
+    other.store('"product-9-1-1"', b'{"data":9}')
+    old = cache.lookup("product_details", "8")
+    cache.invalidate("products", products=(8,))
+    fresh = cache.lookup("product_details", "8")
+    old.store('"product-8-1-1"', b'{"data":"stale"}')
+    fresh.store('"product-8-2-1"', b'{"data":"current"}')
+    assert cache.lookup("product_details", "8").hit.body == b'{"data":"current"}'
+    assert cache.lookup("product_details", "9").hit.body == b'{"data":9}'
+
+
+def test_concurrent_miss_waits_for_one_fill_and_times_out_safely(redis_cache, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    cache, _ = redis_cache
+    leader = cache.lookup("shops", "default")
+    monkeypatch.setattr(caching, "WAIT_SECONDS", 0)
+    assert cache.lookup("shops", "default") is None
+    monkeypatch.setattr(caching, "WAIT_SECONDS", 1)
+    waiting = Event()
+    sleep = caching.sleep
+
+    def signal(seconds):
+        waiting.set()
+        sleep(seconds)
+
+    monkeypatch.setattr(caching, "sleep", signal)
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        readers = [pool.submit(cache.lookup, "shops", "default") for _ in range(4)]
+        assert waiting.wait(1)
+        leader.store('"' + "a" * 64 + '"', b'{"data":[]}')
+        assert all(reader.result().hit.body == b'{"data":[]}' for reader in readers)
+
+
+def test_popular_slots_cannot_confuse_colliding_filters(redis_cache):
+    from hashlib import sha256
+
+    cache, _ = redis_cache
+    seen = {}
+    for i in range(4097):
+        variant = f"term-{i}"
+        slot = sha256(variant.encode()).hexdigest()[:3]
+        if slot in seen:
+            break
+        seen[slot] = variant
+    previous = seen[slot]
+    assert previous != variant
+    assert cache.lookup("products", previous, repeated=True) is None
+    first = cache.lookup("products", previous, repeated=True)
+    first.store('"' + "b" * 64 + '"', b'{"data":"first"}')
+    assert cache.lookup("products", variant, repeated=True) is None
+    second = cache.lookup("products", variant, repeated=True)
+    assert second.value_key == first.value_key and second.hit is None
+    second.store('"' + "c" * 64 + '"', b'{"data":"second"}')
+    assert cache.lookup("products", previous, repeated=True) is None
+    assert cache.lookup("products", variant, repeated=True).hit.body == b'{"data":"second"}'

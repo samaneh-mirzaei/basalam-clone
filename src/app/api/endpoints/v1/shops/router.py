@@ -4,7 +4,10 @@ from fastapi import APIRouter, Body, Header, Request
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 
-from app.api.catalog import catalog_response, decode_cursor, encode_cursor, page_response, tag
+from app.api.catalog import (
+    PUBLIC_CACHE, REVALIDATE_PUBLIC, cached_catalog_response, catalog_response,
+    decode_cursor, encode_cursor, lookup_public, page_response, tag,
+)
 from app.api.dependencies import CurrentUser, OptionalUser, SessionDep, can_moderate_shops, require_operator
 from app.api.http import ContractRoute, created, supplied_patch_fields
 from app.api.representations import shop_data
@@ -31,6 +34,12 @@ def list_shops(request: Request, session: SessionDep, user: OptionalUser, q: str
         raise APIError(422, "VALIDATION_FAILED", "Invalid shop status.")
     filters = {"q": q, "status": status}
     marker = decode_cursor(cursor, filters)
+    lookup = None
+    if status is None and q is None and cursor is None and limit == 20:
+        lookup = lookup_public("shops", "default")
+        cached = cached_catalog_response(request, lookup, REVALIDATE_PUBLIC)
+        if cached is not None:
+            return cached
     query = select(Shop)
     if status:
         query = query.where(Shop.status == status)
@@ -43,7 +52,9 @@ def list_shops(request: Request, session: SessionDep, user: OptionalUser, q: str
         query = query.where((Shop.created_at < datetime.fromisoformat(marker[0])) | ((Shop.created_at == datetime.fromisoformat(marker[0])) & (Shop.id < marker[1])))
     rows = session.scalars(query.order_by(Shop.created_at.desc(), Shop.id.desc()).limit(limit + 1)).all()
     next_cursor = encode_cursor(filters, [rows[limit - 1].created_at.isoformat(), rows[limit - 1].id]) if len(rows) > limit else None
-    return page_response(request, [shop_data(row) for row in rows[:limit]], limit, next_cursor, private=bool(status))
+    return page_response(request, [shop_data(row) for row in rows[:limit]], limit, next_cursor,
+                         private=bool(status), cache_lookup=lookup,
+                         cache_control=REVALIDATE_PUBLIC if lookup else PUBLIC_CACHE)
 
 
 @router.post(
@@ -62,6 +73,7 @@ def create_shop(body: ShopWrite, user: CurrentUser, session: SessionDep):
         session.rollback()
         code = "USER_ALREADY_HAS_SHOP" if session.scalar(select(Shop.id).where(Shop.owner_id == user.id)) else "SHOP_SLUG_EXISTS"
         raise APIError(409, code, "Shop already exists.") from exc
+    invalidate_catalog_cache("shops")
     session.refresh(shop)
     return created(shop_data(shop), f"/api/v1/shops/{shop.id}")
 
@@ -86,11 +98,18 @@ def my_shop(request: Request, user: CurrentUser, session: SessionDep):
     description="Guests see active shops only. The owner and operators can also read a closed or suspended shop. Returns an ETag; public callers may send `If-None-Match` for 304. Missing or concealed shops return 404.",
 )
 def get_shop(shop_id: int, request: Request, session: SessionDep, user: OptionalUser):
+    lookup = lookup_public("shop_details", str(shop_id)) if user is None else None
+    cached = cached_catalog_response(request, lookup, REVALIDATE_PUBLIC)
+    if cached is not None:
+        return cached
     shop = session.get(Shop, shop_id)
     if shop is None or (shop.status != "active" and (user is None or (user.id != shop.owner_id and not can_moderate_shops(user)))):
+        if lookup is not None:
+            lookup.release()
         raise APIError(404, "SHOP_NOT_FOUND", "Shop not found.")
     private = bool(user and (user.id == shop.owner_id or can_moderate_shops(user)))
-    return catalog_response(request, shop_data(shop), tag("shop", shop.id, shop.version), private)
+    return catalog_response(request, shop_data(shop), tag("shop", shop.id, shop.version), private,
+                            cache_lookup=lookup, cache_control=REVALIDATE_PUBLIC)
 
 
 @router.patch(
@@ -124,8 +143,11 @@ def update_shop(shop_id: int, body: Annotated[ShopPatch, Body(media_type="applic
     except IntegrityError as exc:
         session.rollback()
         raise APIError(409, "SHOP_SLUG_EXISTS", "Shop slug already exists.") from exc
+    # Product detail embeds the shop summary and its version in its ETag.
     if "status" in changes:
-        invalidate_catalog_cache("products")
+        invalidate_catalog_cache("shops", "product_details", "products", shop=shop_id)
+    else:
+        invalidate_catalog_cache("shops", "product_details", shop=shop_id)
     session.refresh(shop)
     return catalog_response_for_write(shop)
 

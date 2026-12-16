@@ -141,10 +141,14 @@ class RequestTimingMiddleware:
         start = perf_counter()
         entered = datetime.now(timezone.utc).isoformat()
         status, complete = 500, False
+        cache = "BYPASS"
         async def measured_send(message):
-            nonlocal status, complete
+            nonlocal status, complete, cache
             if message["type"] == "http.response.start":
                 status = message["status"]
+                for key, value in message.get("headers", ()):
+                    if key.lower() == b"x-catalog-cache" and value in (b"HIT", b"MISS"):
+                        cache = value.decode("ascii")
             await send(message)
             if message["type"] == "http.response.body" and not message.get("more_body", False):
                 complete = True
@@ -152,7 +156,7 @@ class RequestTimingMiddleware:
             await self.app(scope, receive, measured_send)
         finally:
             row = record.snapshot()
-            row.update(started_utc=entered, completed_utc=datetime.now(timezone.utc).isoformat(),
+            row.update(catalog_cache=cache, started_utc=entered, completed_utc=datetime.now(timezone.utc).isoformat(),
                        server_ms=(perf_counter()-start)*1000, method=scope["method"],
                        route=getattr(scope.get("route"), "path", "unmatched"), status=status,
                        query_kind="search" if parse_qs(scope.get("query_string", b"").decode("latin-1")).get("q", [""])[0] else "default",
